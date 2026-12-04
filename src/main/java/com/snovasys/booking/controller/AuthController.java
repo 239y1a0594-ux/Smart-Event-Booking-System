@@ -1,0 +1,5 @@
+package com.snovasys.booking.controller;
+import com.snovasys.booking.dto.Requests;import com.snovasys.booking.model.AppUser;import com.snovasys.booking.repository.UserRepository;import jakarta.validation.Valid;import org.springframework.http.*;import org.springframework.security.crypto.password.PasswordEncoder;import org.springframework.web.bind.annotation.*;import org.springframework.web.server.ResponseStatusException;import java.util.Map;
+@RestController @RequestMapping("/api/auth") public class AuthController {private final UserRepository users;private final PasswordEncoder encoder;public AuthController(UserRepository u,PasswordEncoder e){users=u;encoder=e;}
+ @PostMapping("/signup") public ResponseEntity<?> signup(@Valid @RequestBody Requests.Signup r){if(users.findByEmailIgnoreCase(r.email()).isPresent())throw new ResponseStatusException(HttpStatus.CONFLICT,"Email already registered");AppUser u=users.save(new AppUser(r.fullName(),r.email().toLowerCase(),encoder.encode(r.password())));return ResponseEntity.status(201).body(Map.of("id",u.id,"name",u.fullName,"email",u.email,"message","Account created. Log in using your email and password."));}
+}

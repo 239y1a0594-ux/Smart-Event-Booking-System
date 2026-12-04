@@ -1,0 +1,30 @@
+package com.snovasys.booking.service;
+
+import com.snovasys.booking.model.*; import com.snovasys.booking.repository.*;
+import org.springframework.beans.factory.annotation.Value; import org.springframework.http.HttpStatus; import org.springframework.stereotype.Service; import org.springframework.transaction.annotation.Transactional; import org.springframework.web.server.ResponseStatusException;
+import java.time.*; import java.util.*;
+
+@Service
+public class BookingService {
+ private final EventRepository events; private final HoldRepository holds; private final BookingRepository bookings; private final UserRepository users; private final int holdMinutes;
+ public BookingService(EventRepository e,HoldRepository h,BookingRepository b,UserRepository u,@Value("${app.hold-minutes:2}") int m){events=e;holds=h;bookings=b;users=u;holdMinutes=m;}
+ private AppUser user(String email){return users.findByEmailIgnoreCase(email).orElseThrow(()->new ResponseStatusException(HttpStatus.UNAUTHORIZED));}
+ private Event eventLock(Long id){return events.lockById(id).orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"Event not found"));}
+ private void releaseExpired(Event e){Instant now=Instant.now();for(SeatHold h:holds.expired(e.id,now)){h.status="EXPIRED";e.remainingSeats=Math.addExact(e.remainingSeats,h.quantity);holds.save(h);}if(e.remainingSeats>e.capacity)throw new IllegalStateException("Inventory reconciliation violation");}
+ @Transactional public Map<String,Object> createEvent(String email,String name,int capacity){AppUser u=user(email);Event e=events.save(new Event(name,capacity,u.id));return eventView(e);}
+ @Transactional public List<Map<String,Object>> listEvents(){List<Event> all=events.findAll();List<Map<String,Object>> out=new ArrayList<>();for(Event item:all){Event e=eventLock(item.id);releaseExpired(e);out.add(eventView(e));}return out;}
+ private Map<String,Object> eventView(Event e){Map<String,Object> m=new LinkedHashMap<>();m.put("id",e.id);m.put("name",e.name);m.put("capacity",e.capacity);m.put("available",e.remainingSeats);return m;}
+ @Transactional public Map<String,Object> createHold(String email,Long eventId,int quantity){if(quantity<1||quantity>20)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Quantity must be between 1 and 20");AppUser u=user(email);Event e=eventLock(eventId);releaseExpired(e);if(e.remainingSeats<quantity)throw new ResponseStatusException(HttpStatus.CONFLICT,"Not enough seats available");e.remainingSeats-=quantity;SeatHold h=holds.save(new SeatHold(e.id,u.id,quantity,Instant.now().plus(Duration.ofMinutes(holdMinutes))));return holdView(h);}
+ @Transactional public Map<String,Object> confirm(String email,Long holdId,String key){if(key==null||key.isBlank()||key.length()>120)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"A valid Idempotency-Key header is required");AppUser u=user(email);
+  Optional<Booking> prior=bookings.findByIdempotencyKey(key);if(prior.isPresent()){Booking b=prior.get();if(!b.userId.equals(u.id)||!b.holdId.equals(holdId))throw new ResponseStatusException(HttpStatus.CONFLICT,"Idempotency key already belongs to another request");return bookingView(b);}
+  SeatHold initial=holds.findById(holdId).orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"Hold not found"));Event e=eventLock(initial.eventId);Optional<Booking> afterLock=bookings.findByIdempotencyKey(key);if(afterLock.isPresent()){Booking b=afterLock.get();if(!b.userId.equals(u.id)||!b.holdId.equals(holdId))throw new ResponseStatusException(HttpStatus.CONFLICT,"Idempotency key already belongs to another request");return bookingView(b);}SeatHold h=holds.lockById(holdId).orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND));if(!h.userId.equals(u.id))throw new ResponseStatusException(HttpStatus.FORBIDDEN,"You do not own this hold");releaseExpired(e);
+  if(!h.status.equals("ACTIVE")||!h.expiresAt.isAfter(Instant.now()))throw new ResponseStatusException(HttpStatus.CONFLICT,"Hold is no longer active");
+  h.status="CONFIRMED";holds.save(h);Booking b=bookings.save(new Booking(h,key));return bookingView(b);
+ }
+ @Transactional public void cancelHold(String email,Long holdId){AppUser u=user(email);SeatHold initial=holds.findById(holdId).orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND));Event e=eventLock(initial.eventId);SeatHold h=holds.lockById(holdId).orElseThrow();if(!h.userId.equals(u.id))throw new ResponseStatusException(HttpStatus.FORBIDDEN,"You do not own this hold");releaseExpired(e);if(h.status.equals("ACTIVE")){h.status="CANCELLED";e.remainingSeats=Math.addExact(e.remainingSeats,h.quantity);holds.save(h);}}
+ @Transactional public void cancelBooking(String email,Long bookingId){AppUser u=user(email);Booking initial=bookings.findById(bookingId).orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND));Event e=eventLock(initial.eventId);Booking b=bookings.lockById(bookingId).orElseThrow();if(!b.userId.equals(u.id))throw new ResponseStatusException(HttpStatus.FORBIDDEN,"You do not own this booking");if(b.status.equals("CONFIRMED")){b.status="CANCELLED";b.cancelledAt=Instant.now();e.remainingSeats=Math.addExact(e.remainingSeats,b.quantity);bookings.save(b);}}
+ @Transactional(readOnly=true) public Map<String,Object> mine(String email){AppUser u=user(email);List<Map<String,Object>> hs=holds.findByUserIdOrderByCreatedAtDesc(u.id).stream().map(this::holdView).toList();List<Map<String,Object>> bs=bookings.findByUserIdOrderByCreatedAtDesc(u.id).stream().map(this::bookingView).toList();return Map.of("holds",hs,"bookings",bs);}
+ private Map<String,Object> holdView(SeatHold h){return Map.of("id",h.id,"eventId",h.eventId,"quantity",h.quantity,"status",h.status,"expiresAt",h.expiresAt.toString());}
+ private Map<String,Object> bookingView(Booking b){return Map.of("id",b.id,"holdId",b.holdId,"eventId",b.eventId,"quantity",b.quantity,"status",b.status,"idempotencyKey",b.idempotencyKey);}
+ @Transactional public void sweep(){for(Long id:holds.expiredEventIds(Instant.now())){Event e=events.lockById(id).orElse(null);if(e!=null)releaseExpired(e);}}
+}
